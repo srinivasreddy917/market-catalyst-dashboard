@@ -3,6 +3,8 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 import requests
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor
@@ -44,6 +46,67 @@ def metrics(h):
     sma=c.rolling(200).mean().iloc[-1]
     return {'Price':c.iloc[-1],'Change %':c.pct_change().iloc[-1]*100,'50 DMA':c.rolling(50).mean().iloc[-1],'200 DMA':sma,'Distance %':(c.iloc[-1]/sma-1)*100,'RSI':rsi.iloc[-1],'ATR':tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean().iloc[-1],'20d realized vol %':c.pct_change().rolling(20).std().iloc[-1]*np.sqrt(252)*100,'Prior high':h.High.iloc[-2],'Prior low':h.Low.iloc[-2],'Bar date':str(h.index[-1].date())}
 
+@st.cache_data(ttl=1800,show_spinner=False)
+def chart_history(symbol,period,interval):
+    return yf.Ticker(symbol).history(period=period,interval=interval,auto_adjust=True,prepost=False)
+
+def trading_chart(symbol):
+    st.subheader(f'{symbol} | Trading terminal')
+    tf=st.radio('Chart range',['1D','5D','1M','3M','6M','1Y'],horizontal=True,key='chart_tf')
+    period,interval={'1D':('5d','5m'),'5D':('5d','15m'),'1M':('1mo','1h'),'3M':('1y','1d'),'6M':('2y','1d'),'1Y':('2y','1d')}[tf]
+    overlays=st.multiselect('Overlays',['EMA 9','EMA 21','SMA 50','SMA 200','VWAP'],default=['EMA 9','EMA 21','VWAP'] if interval!='1d' else ['SMA 50','SMA 200'],key='overlays')
+    style=st.radio('Price style',['Candles','Line'],horizontal=True)
+    try:
+        h=chart_history(symbol,period,interval).dropna(subset=['Close']).copy()
+        if len(h)<22: raise ValueError('Insufficient bars')
+        if h.index.tz is not None: h.index=h.index.tz_convert(CT)
+        c=h.Close
+        for n in [9,21]: h[f'EMA {n}']=c.ewm(span=n,adjust=False).mean()
+        for n in [50,200]: h[f'SMA {n}']=c.rolling(n).mean()
+        if interval!='1d':
+            day=h.index.date; h['VWAP']=(((h.High+h.Low+c)/3*h.Volume).groupby(day).cumsum()/h.Volume.groupby(day).cumsum().replace(0,np.nan))
+        d=c.diff(); u=d.clip(lower=0).ewm(alpha=1/14,adjust=False,min_periods=14).mean(); v=(-d.clip(upper=0)).ewm(alpha=1/14,adjust=False,min_periods=14).mean(); h['RSI']=100-100/(1+u/v)
+        h['MACD']=c.ewm(span=12,adjust=False).mean()-c.ewm(span=26,adjust=False).mean(); h['Signal']=h.MACD.ewm(span=9,adjust=False).mean()
+        if tf=='1D': h=h[h.index.date==h.index[-1].date()]
+        elif interval=='1d': h=h.tail({'3M':63,'6M':126,'1Y':252}[tf])
+        fig=make_subplots(rows=4,cols=1,shared_xaxes=True,vertical_spacing=.035,row_heights=[.58,.14,.14,.14])
+        x=h.index.strftime('%Y-%m-%d %H:%M' if interval!='1d' else '%Y-%m-%d')
+        if style=='Candles': fig.add_trace(go.Candlestick(x=x,open=h.Open,high=h.High,low=h.Low,close=h.Close,name='Price'),row=1,col=1)
+        else: fig.add_trace(go.Scatter(x=x,y=h.Close,name='Price'),row=1,col=1)
+        for name in overlays:
+            if name in h: fig.add_trace(go.Scatter(x=x,y=h[name],name=name,mode='lines'),row=1,col=1)
+        fig.add_trace(go.Bar(x=x,y=h.Volume,name='Volume',marker_color=np.where(h.Close>=h.Open,'#22c55e','#ef4444')),row=2,col=1)
+        fig.add_trace(go.Scatter(x=x,y=h.RSI,name='RSI 14'),row=3,col=1); fig.add_hline(y=70,row=3,col=1,line_dash='dot'); fig.add_hline(y=30,row=3,col=1,line_dash='dot')
+        fig.add_trace(go.Scatter(x=x,y=h.MACD,name='MACD'),row=4,col=1); fig.add_trace(go.Scatter(x=x,y=h.Signal,name='Signal'),row=4,col=1)
+        fig.update_xaxes(type='category',nticks=8,showspikes=True,spikemode='across'); fig.update_layout(height=800,template='plotly_dark',xaxis_rangeslider_visible=False,hovermode='x unified',margin=dict(l=10,r=10,t=20,b=10),legend=dict(orientation='h'))
+        st.plotly_chart(fig,use_container_width=True,key='main_chart'); st.caption(f'Latest displayed bar: {h.index[-1]} CT; may be incomplete or delayed. Moving averages are in chart bars, not days unless daily. VWAP resets each CT date.')
+    except Exception as e: st.warning(f'Chart unavailable: {e}')
+
+def directional(symbol,rows,budget,now):
+    st.subheader('Call / put contract research')
+    if symbol.endswith('-USD') or symbol not in rows: st.info('Equity options or underlying data unavailable.'); return
+    r=rows[symbol]; spot=r['Price']; bull=spot>r['50 DMA'] and r['RSI']>50; bear=spot<r['50 DMA'] and r['RSI']<50
+    st.write('Daily bias: '+('Bullish' if bull else 'Bearish' if bear else 'Mixed / wait'))
+    st.caption('Daily bias is a heuristic, not a forecast. Confirm with current session VWAP and opening range; do not enter solely on this signal.')
+    st.write(f"Call trigger: break and hold above prior high ${r['Prior high']:.2f} and session VWAP. Put trigger: break and hold below prior low ${r['Prior low']:.2f} and session VWAP.")
+    try:
+        ex=[e for e in expiries(symbol) if 0<=(pd.Timestamp(e).date()-now.date()).days<=14]
+        if not ex: st.info('No expirations returned'); return
+        ex.sort(key=lambda e:(not 3<=(pd.Timestamp(e).date()-now.date()).days<=14,e))
+        exp=st.selectbox('Directional expiration',ex,key='direction_exp'); dte=(pd.Timestamp(exp).date()-now.date()).days
+        if dte<3: st.warning('Short expiration: elevated gamma and time-decay risk.')
+        calls,puts=chain(symbol,exp)
+        for side,frame in [('Call',calls),('Put',puts)]:
+            st.markdown(f'**{side} candidates — {exp}**')
+            f=frame.copy(); f['Cost $']=f.ask*100; f['Spread %']=100*(f.ask-f.bid)/((f.ask+f.bid)/2).replace(0,np.nan); f['Distance %']=100*(f.strike/spot-1).abs(); f['Break-even']=f.strike+(f.ask if side=='Call' else -f.ask); f['Move to BE %']=100*(f['Break-even']/spot-1); f['IV %']=100*f.impliedVolatility
+            f=f[(f.bid>0)&(f.ask>=f.bid)&(f['Cost $']<=budget)&(f['Distance %']<=3)&(f['Spread %']<=10)&(f.openInterest.fillna(0)>=100)].copy()
+            f['Rank score']=f['Distance %']+f['Spread %']/2
+            f=f.sort_values(['Rank score','openInterest'],ascending=[True,False]).head(5)
+            if f.empty: st.info('No contract passes budget, near-ATM and liquidity screens.'); continue
+            st.dataframe(f[['strike','bid','ask','Cost $','Break-even','Move to BE %','IV %','Spread %','openInterest','volume','lastTradeDate']].round(2),hide_index=True)
+        st.caption('Ranking favors near-ATM strikes and tight spreads, not probability of profit. One contract; ask-based costs exclude fees. Quotes have no reliable timestamp. Verify in Robinhood. Full premium at risk.')
+    except Exception as e: st.warning(f'Directional chain unavailable: {e}')
+
 st.title('Market Catalyst Dashboard')
 st.caption('Robinhood • Moderate risk • 0–14 DTE • Central Time • Research only')
 budget=st.sidebar.slider('Maximum total premium ($)',500,1000,1000,50)
@@ -63,6 +126,7 @@ def dashboard():
     tabs=st.tabs(['Overview','Events & earnings','Technicals & day trading','Options','Crypto','News','Calculator'])
     df=pd.DataFrame.from_dict(rows,orient='index').round(2)
     with tabs[0]:
+        trading_chart(symbol)
         if not df.empty:
             cols=st.columns(4)
             for col,s in zip(cols,['QQQ','AMD','TSLA','META']):
@@ -99,6 +163,8 @@ def dashboard():
             else: st.info('Equity opening range unavailable or not applicable.')
         except Exception as e: st.warning(f'Intraday data unavailable: {e}')
     with tabs[3]:
+        directional(symbol,rows,budget,now)
+        st.divider()
         st.subheader('Near-ATM long straddle screener')
         st.caption('Select a catalyst date; contracts must expire on or after it. Verify exact event time, especially after-close releases.')
         catalyst=st.date_input('Catalyst date',now.date(),key='catalyst'); after=st.checkbox('Catalyst occurs after market close')
